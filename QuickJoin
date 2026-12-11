@@ -1,0 +1,164 @@
+// @description 로블록스 비공개 서버 링크를 웹페이지 없이 바로 로블록스 앱으로 접속합니다.
+// @version 0.3.0
+// @author me
+// @permissions gateway hooks
+
+/*
+ * Vencord RobloxQuickJoin -> Sunbird (Phoenix) 포팅 초안 v0.2
+ *
+ * 동작하는 부분
+ *   - 링크 판별/변환(toDeepLink), 딥링크 허용 목록 검증, 설정
+ *   - 메시지 길게 누르기 메뉴에 "로블록스로 바로 접속" 행 추가 (로블록스 링크가 있는 메시지에만 표시)
+ *   - 앱 실행에 실패하면 원래 플러그인처럼 웹 링크로 대체 (openUrl 없으면 링크 복사)
+ *
+ * 아직 비어 있는 부분
+ *   - launchApp(): roblox:// 를 실제로 OS/안드로이드에 넘기는 호출
+ *   - 링크를 "직접 탭"했을 때 가로채기 (debugEvents 로 탭 이벤트를 먼저 확인해야 함)
+ */
+
+const settings = phoenix.settings.define({
+  legacyLinks: {
+    type: "switch",
+    title: "옛 방식 링크도 바로 접속",
+    description: "/games/<id>?privateServerLinkCode=... 형태의 링크도 처리",
+    default: true,
+  },
+  debugEvents: {
+    type: "switch",
+    title: "디버그 로그",
+    description: "로블록스 링크 감지와 탭 이벤트를 로그에 남김 (링크 탭 가로채기 조사용)",
+    default: false,
+  },
+});
+
+const CODE_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const SHARE_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?share\/?$/i;
+const GAME_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?games\/(\d+)/i;
+
+// native.ts 의 허용 목록과 동일: 이 형태가 아니면 전부 거부
+const SHARE_RE = /^roblox:\/\/navigation\/share_links\?code=[A-Za-z0-9_-]{8,64}&type=Server$/;
+const LEGACY_RE = /^roblox:\/\/placeId=\d{1,20}&linkCode=[A-Za-z0-9_-]{1,64}$/;
+
+// QuickJS에는 URL/URLSearchParams가 없을 수 있어서 직접 파싱한다
+function parseHttpUrl(href) {
+  const m = /^(https?):\/\/([^\/?#:]+)(?::\d+)?(\/[^?#]*)?(?:\?([^#]*))?(?:#.*)?$/i.exec(href);
+  if (!m) return null;
+  const params = {};
+  for (const pair of (m[4] || "").split("&")) {
+    if (!pair) continue;
+    const i = pair.indexOf("=");
+    const k = i < 0 ? pair : pair.slice(0, i);
+    const v = i < 0 ? "" : pair.slice(i + 1);
+    try {
+      params[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, " "));
+    } catch {
+      /* 잘못된 인코딩은 무시 */
+    }
+  }
+  return { host: m[2].toLowerCase(), path: m[3] || "/", params };
+}
+
+/** 로블록스 웹 링크를 roblox:// 딥링크로 변환. 해당 없으면 null */
+function toDeepLink(href) {
+  const url = parseHttpUrl(href);
+  if (!url) return null;
+  if (url.host !== "roblox.com" && url.host !== "www.roblox.com") return null;
+
+  // 새 방식: https://www.roblox.com/share?code=...&type=Server
+  if (SHARE_PATH_RE.test(url.path)) {
+    const code = url.params.code;
+    if (url.params.type === "Server" && code && CODE_RE.test(code))
+      return `roblox://navigation/share_links?code=${code}&type=Server`;
+    return null;
+  }
+
+  // 옛 방식: https://www.roblox.com/games/<placeId>/<이름>?privateServerLinkCode=...
+  if (settings.legacyLinks) {
+    const m = GAME_PATH_RE.exec(url.path);
+    const linkCode = url.params.privateServerLinkCode;
+    if (m && linkCode && CODE_RE.test(linkCode)) return `roblox://placeId=${m[1]}&linkCode=${linkCode}`;
+  }
+  return null;
+}
+
+/** 메시지 본문과 임베드에서 로블록스 딥링크 후보를 모두 찾는다 */
+function findDeepLinks(message) {
+  const urls = new Set();
+  for (const m of (message.content || "").matchAll(/https?:\/\/[^\s<>()]+/gi)) {
+    urls.add(m[0].replace(/[.,;!?]+$/, ""));
+  }
+  for (const e of message.embeds || []) if (e.url) urls.add(e.url);
+
+  const out = [];
+  for (const href of urls) {
+    const deep = toDeepLink(href);
+    if (deep) out.push({ href, deep });
+  }
+  return out;
+}
+
+// 앱 실행: phoenix.ui.openUrl 은 roblox:// 를 거부하므로,
+// https 중계 페이지를 열고 그 페이지가 즉시 roblox:// 로 넘겨준다.
+// 딥링크는 # 뒤(해시)에 넣어서 중계 서버로 전송되지 않게 한다.
+// ↓ 본인이 올린 중계 페이지 주소로 바꾸세요 (예: GitHub Pages)
+const RELAY_URL = "https://YOUR-NAME.github.io/roblox-relay/";
+
+function launchApp(deepLink) {
+  if (RELAY_URL.includes("YOUR-NAME")) throw new Error("RELAY_URL 을 설정하지 않았습니다");
+  if (!phoenix.ui.openUrl) throw new Error("이 플랫폼에는 openUrl 이 없습니다");
+  phoenix.ui.openUrl(RELAY_URL + "#" + encodeURIComponent(deepLink));
+}
+
+function openRoblox(deepLink, href) {
+  if (!(SHARE_RE.test(deepLink) || LEGACY_RE.test(deepLink))) throw new Error("허용되지 않은 로블록스 딥링크입니다.");
+  try {
+    launchApp(deepLink);
+  } catch (err) {
+    // 원래 플러그인의 catch 와 같은 동작: 브라우저로 대체
+    phoenix.log.error(`[RobloxQuickJoin] 앱 실행 실패, 브라우저로 대체합니다: ${err}`);
+    if (phoenix.ui.openUrl) {
+      phoenix.ui.openUrl(href);
+    } else {
+      phoenix.ui.copy(href);
+      phoenix.ui.toast("앱을 열 수 없어 링크를 복사했어요");
+    }
+  }
+}
+
+// 메시지 길게 누르기 메뉴: 로블록스 링크가 있는 메시지에만 보인다
+phoenix.ui.addMessageAction({
+  label: "로블록스로 바로 접속",
+  visible: (ctx) => !!ctx.message && findDeepLinks(ctx.message).length > 0,
+  async onPress(ctx) {
+    const links = ctx.message ? findDeepLinks(ctx.message) : [];
+    if (!links.length) return;
+    let pick = 0;
+    if (links.length > 1) {
+      pick = await phoenix.ui.choose({ title: "접속할 링크", options: links.map((l) => l.href) });
+      if (pick < 0) return;
+    }
+    openRoblox(links[pick].deep, links[pick].href);
+  },
+});
+
+// 디버그: 새 메시지의 로블록스 링크 감지
+phoenix.on(phoenix.gateway.messageCreate, (message) => {
+  if (!settings.debugEvents) return;
+  for (const { deep } of findDeepLinks(message)) phoenix.log.info(`[RobloxQuickJoin] 감지: ${deep}`);
+});
+
+// 디버그: 링크를 탭했을 때 어떤 이벤트/페이로드가 오는지 확인 (관찰만 하고 막지 않는다)
+try {
+  phoenix.ui.onEvent("press", (ev) => {
+    if (!settings.debugEvents) return;
+    let s = "";
+    try {
+      s = JSON.stringify(ev.payload) || "";
+    } catch {
+      /* 직렬화 불가한 페이로드는 무시 */
+    }
+    if (s.includes("roblox")) phoenix.log.info(`[RobloxQuickJoin] press node=${ev.node} msg=${ev.messageId} payload=${s}`);
+  });
+} catch (err) {
+  phoenix.log.warn(`[RobloxQuickJoin] onEvent 사용 불가 (hooks 권한 필요할 수 있음): ${err}`);
+}
